@@ -38,11 +38,17 @@ defmodule TeslaMate.MultiTenant.RuntimeSupervisor do
             collect_start_error(supervisor, tenant, acc)
 
           {:ok, _pid} ->
-            if tenant_changed?(tenant) do
-              :ok = stop_tenant(supervisor, tenant.id)
-              collect_start_error(supervisor, tenant, acc)
-            else
-              acc
+            cond do
+              tenant_changed?(tenant) ->
+                :ok = stop_tenant(supervisor, tenant.id)
+                collect_start_error(supervisor, tenant, acc)
+
+              in_place_changed?(tenant) ->
+                apply_in_place(tenant)
+                acc
+
+              true ->
+                acc
             end
         end
       end)
@@ -101,6 +107,26 @@ defmodule TeslaMate.MultiTenant.RuntimeSupervisor do
     TenantState.fingerprint(tenant_id) != Tenant.fingerprint(tenant)
   rescue
     _ -> true
+  catch
+    :exit, _ -> true
+  end
+
+  defp in_place_changed?(%Tenant{id: tenant_id} = tenant) do
+    TenantState.tenant(tenant_id) != tenant
+  rescue
+    _ -> false
+  catch
+    :exit, _ -> false
+  end
+
+  defp apply_in_place(%Tenant{} = tenant) do
+    Logger.info("Applying in-place update of tenant #{tenant.id}")
+    :ok = TenantState.put(tenant.id, tenant)
+  rescue
+    error -> Logger.warning("Could not apply in-place update of tenant #{tenant.id}: #{inspect(error)}")
+  catch
+    :exit, reason ->
+      Logger.warning("Could not apply in-place update of tenant #{tenant.id}: #{inspect(reason)}")
   end
 
   defp collect_start_error(supervisor, tenant, acc) do

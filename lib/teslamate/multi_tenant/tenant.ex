@@ -51,8 +51,15 @@ defmodule TeslaMate.MultiTenant.Tenant do
   def active?(%__MODULE__{status: status}), do: status in [nil, "", "active"]
 
   def fingerprint(%__MODULE__{} = tenant) do
+    metadata =
+      case tenant.metadata do
+        %{} = map -> Map.delete(map, "geocoder")
+        nil -> %{}
+        other -> other
+      end
+
     :sha256
-    |> :crypto.hash(:erlang.term_to_binary(tenant))
+    |> :crypto.hash(:erlang.term_to_binary(%{tenant | metadata: metadata}))
     |> Base.encode16(case: :lower)
   end
 

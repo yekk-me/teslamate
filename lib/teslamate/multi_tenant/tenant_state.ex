@@ -12,6 +12,7 @@ defmodule TeslaMate.MultiTenant.TenantState do
 
   def tenant(tenant_id), do: GenServer.call(via(tenant_id), :tenant)
   def fingerprint(tenant_id), do: GenServer.call(via(tenant_id), :fingerprint)
+  def put(tenant_id, %Tenant{} = tenant), do: GenServer.call(via(tenant_id), {:put, tenant})
 
   def via(tenant_id),
     do: {:via, Registry, {TeslaMate.MultiTenant.Registry, {:tenant_state, tenant_id}}}
@@ -26,6 +27,9 @@ defmodule TeslaMate.MultiTenant.TenantState do
   def handle_call(:fingerprint, _from, tenant) do
     {:reply, Tenant.fingerprint(tenant), tenant}
   end
+
+  @impl true
+  def handle_call({:put, %Tenant{} = tenant}, _from, _tenant), do: {:reply, :ok, tenant}
 
   def child_spec(opts) do
     tenant = Keyword.fetch!(opts, :tenant)

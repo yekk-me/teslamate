@@ -32,20 +32,131 @@ defmodule TeslaMate.Locations do
                _ -> Geocoder
              end)
 
+  @default_address_cache_radius_m 50.0
+
   def find_address(%{latitude: lat, longitude: lng}) do
-    %GlobalSettings{language: lang} = Settings.get_global_settings!()
+    case find_nearby_address(lat, lng, Geocoder.provider()) do
+      %Address{} = address ->
+        {:ok, address}
 
-    case @geocoder.reverse_lookup(lat, lng, lang) do
-      {:ok, %{osm_id: id, osm_type: type} = attrs} ->
-        case Repo.get_by(Address, osm_id: id, osm_type: type) do
-          %Address{} = address -> {:ok, address}
-          nil -> create_address(attrs)
+      nil ->
+        %GlobalSettings{language: lang} = Settings.get_global_settings!()
+
+        case @geocoder.reverse_lookup(lat, lng, lang) do
+          {:ok, %{osm_id: id, osm_type: type} = attrs} ->
+            case Repo.get_by(Address, osm_id: id, osm_type: type) do
+              %Address{} = address -> {:ok, address}
+              nil -> create_address(attrs)
+            end
+
+          {:error, reason} ->
+            {:error, reason}
         end
-
-      {:error, reason} ->
-        {:error, reason}
     end
   end
+
+  # Baidu reverse geocode stores BD-09 coordinates (hundreds of meters offset
+  # from WGS-84) and placeholder strings ("未知街道"), so skip local caching.
+  defp find_nearby_address(_lat, _lng, :baidu), do: nil
+
+  defp find_nearby_address(lat, lng, provider) do
+    radius = address_cache_radius_m()
+
+    with true <- radius > 0,
+         {:ok, lat_f} <- coord_to_float(lat),
+         {:ok, lng_f} <- coord_to_float(lng),
+         true <- lat_f >= -90.0 and lat_f <= 90.0 and lng_f >= -180.0 and lng_f <= 180.0 do
+      Address
+      |> where([a], a.osm_type != "unknown")
+      |> where([a], not is_nil(a.name) or not is_nil(a.road))
+      |> filter_address_provider(provider)
+      |> where(
+        [a],
+        fragment(
+          "earth_box(ll_to_earth(?::float8, ?::float8), ?::float8) @> ll_to_earth(?, ?) AND earth_distance(ll_to_earth(?::float8, ?::float8), ll_to_earth(?, ?)) < ?::float8",
+          ^lat_f,
+          ^lng_f,
+          ^radius,
+          a.latitude,
+          a.longitude,
+          ^lat_f,
+          ^lng_f,
+          a.latitude,
+          a.longitude,
+          ^radius
+        )
+      )
+      |> order_by(
+        [a],
+        asc:
+          fragment(
+            "earth_distance(ll_to_earth(?::float8, ?::float8), ll_to_earth(?, ?))",
+            ^lat_f,
+            ^lng_f,
+            a.latitude,
+            a.longitude
+          )
+      )
+      |> limit(1)
+      |> Repo.one()
+    else
+      _ -> nil
+    end
+  end
+
+  defp filter_address_provider(query, :amap) do
+    where(
+      query,
+      [a],
+      fragment(
+        "jsonb_exists(?, 'addressComponent') AND NOT jsonb_exists(?, 'location')",
+        a.raw,
+        a.raw
+      )
+    )
+  end
+
+  defp filter_address_provider(query, :google) do
+    where(query, [a], fragment("jsonb_exists(?, 'address_components')", a.raw))
+  end
+
+  defp filter_address_provider(query, :osm) do
+    where(
+      query,
+      [a],
+      fragment(
+        "NOT jsonb_exists(?, 'addressComponent') AND NOT jsonb_exists(?, 'address_components')",
+        a.raw,
+        a.raw
+      )
+    )
+  end
+
+  defp address_cache_radius_m do
+    case System.get_env("TESLAMATE_ADDRESS_CACHE_RADIUS_M") do
+      nil ->
+        @default_address_cache_radius_m
+
+      raw ->
+        case Float.parse(String.trim(raw)) do
+          {val, ""} when val >= 0 -> val
+          _ -> @default_address_cache_radius_m
+        end
+    end
+  end
+
+  defp coord_to_float(%Decimal{} = d), do: {:ok, Decimal.to_float(d)}
+  defp coord_to_float(v) when is_float(v), do: {:ok, v}
+  defp coord_to_float(v) when is_integer(v), do: {:ok, v * 1.0}
+
+  defp coord_to_float(v) when is_binary(v) do
+    case Float.parse(String.trim(v)) do
+      {f, ""} -> {:ok, f}
+      _ -> :error
+    end
+  end
+
+  defp coord_to_float(_), do: :error
 
   def refresh_addresses(lang) do
     Address
