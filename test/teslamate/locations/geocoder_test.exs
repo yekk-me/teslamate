@@ -8,7 +8,7 @@ defmodule TeslaMate.Locations.GeocoderTest do
   defp geocoder_mock(lat, lon, body) do
     {Tesla.Adapter.Finch, [],
      call: fn %Tesla.Env{} = env, _opts ->
-       assert env.url == "https://nominatim.openstreetmap.org/reverse"
+       assert env.url == "https://nominatim-osm.mytesla.cc/reverse"
 
        assert env.query == [
                 {:format, :jsonv2},
@@ -129,7 +129,7 @@ defmodule TeslaMate.Locations.GeocoderTest do
   test "returns a dummy address if the location cannot be geocoded" do
     with_mock Tesla.Adapter.Finch,
       call: fn %Tesla.Env{} = env, _opts ->
-        assert env.url == "https://nominatim.openstreetmap.org/reverse"
+        assert env.url == "https://nominatim-osm.mytesla.cc/reverse"
 
         assert env.query == [
                  format: :jsonv2,
@@ -160,7 +160,7 @@ defmodule TeslaMate.Locations.GeocoderTest do
     with_mock Tesla.Adapter.Finch,
       call: fn
         %Tesla.Env{} = env, _opts ->
-          assert env.url == "https://nominatim.openstreetmap.org/reverse"
+          assert env.url == "https://nominatim-osm.mytesla.cc/reverse"
 
           assert env.query == [
                    format: :jsonv2,
@@ -227,6 +227,183 @@ defmodule TeslaMate.Locations.GeocoderTest do
                   state: "Auvergne-Rhône-Alpes",
                   state_district: nil
                 }} = Geocoder.reverse_lookup(46.2806871, 6.0134696)
+      end
+    end
+  end
+
+  describe "tenant geocoder selection and amap empty result handling" do
+    alias TeslaMate.MultiTenant.{Tenant, TenantContext, TenantState}
+
+    setup do
+      saved_env =
+        Map.new(["GOOGLE_MAPS_API_KEY", "BD_MAP_AK", "BD_MAP_SK", "AMAP_API_KEY"], fn key ->
+          {key, System.get_env(key)}
+        end)
+
+      Enum.each(Map.keys(saved_env), &System.delete_env/1)
+
+      on_exit(fn ->
+        Enum.each(saved_env, fn
+          {key, nil} -> System.delete_env(key)
+          {key, val} -> System.put_env(key, val)
+        end)
+      end)
+
+      :ok
+    end
+
+    defp with_tenant_state(tenant_id, metadata, fun) do
+      start_supervised!({Registry, keys: :unique, name: TeslaMate.MultiTenant.Registry})
+      {:ok, _} = Registry.register(TeslaMate.MultiTenant.Registry, {:repo, tenant_id}, nil)
+
+      {:ok, tenant} =
+        Tenant.new(%{
+          id: tenant_id,
+          database: %{host: "localhost", name: "db", username: "tm", password: "secret"},
+          metadata: metadata
+        })
+
+      start_supervised!({TenantState, tenant: tenant})
+      TenantContext.run(tenant_id, fun)
+    end
+
+    test "provider/0 respects tenant metadata override over AMAP_API_KEY" do
+      System.put_env("AMAP_API_KEY", "test-amap-key")
+      assert Geocoder.provider() == :amap
+
+      with_tenant_state("geocoder-jp", %{"geocoder" => "osm"}, fn ->
+        assert Geocoder.provider() == :osm
+
+        {:ok, updated} =
+          Tenant.new(%{
+            id: "geocoder-jp",
+            database: %{host: "localhost", name: "db", username: "tm", password: "secret"},
+            metadata: %{"geocoder" => "amap"}
+          })
+
+        assert :ok = TenantState.put("geocoder-jp", updated)
+        assert Geocoder.provider() == :amap
+
+        {:ok, cleared} =
+          Tenant.new(%{
+            id: "geocoder-jp",
+            database: %{host: "localhost", name: "db", username: "tm", password: "secret"},
+            metadata: %{}
+          })
+
+        assert :ok = TenantState.put("geocoder-jp", cleared)
+        assert Geocoder.provider() == :amap
+
+        System.delete_env("AMAP_API_KEY")
+        assert Geocoder.provider() == :osm
+
+        # Explicit amap without AMAP_API_KEY falls back to :osm
+        assert :ok = TenantState.put("geocoder-jp", updated)
+        assert Geocoder.provider() == :osm
+      end)
+    end
+
+    test "reverse_lookup/3 routes to nominatim when tenant sets geocoder=osm despite AMAP_API_KEY" do
+      System.put_env("AMAP_API_KEY", "test-amap-key")
+
+      with_tenant_state("geocoder-osm-route", %{"geocoder" => "osm"}, fn ->
+        with_mock Tesla.Adapter.Finch,
+          call: fn %Tesla.Env{} = env, _opts ->
+            assert env.url == "https://nominatim-osm.mytesla.cc/reverse"
+
+            {:ok,
+             %Tesla.Env{
+               status: 200,
+               headers: [{"content-type", "application/json"}],
+               body: %{
+                 "address" => %{
+                   "road" => "Roppongi-dori",
+                   "city" => "Minato",
+                   "country" => "Japan"
+                 },
+                 "display_name" => "Roppongi-dori, Minato, Tokyo, Japan",
+                 "lat" => "35.6586",
+                 "lon" => "139.7454",
+                 "name" => "Tokyo Tower",
+                 "osm_id" => 123_456,
+                 "osm_type" => "way"
+               }
+             }}
+          end do
+          assert {:ok, %{city: "Minato", country: "Japan", name: "Tokyo Tower", osm_id: 123_456}} =
+                   Geocoder.reverse_lookup(35.6586, 139.7454, "zh")
+        end
+      end)
+    end
+
+    test "amap empty overseas response returns {:error, :amap_empty_result}" do
+      System.put_env("AMAP_API_KEY", "test-amap-key")
+
+      with_mock Tesla.Adapter.Finch,
+        call: fn %Tesla.Env{} = env, _opts ->
+          assert env.url == "https://restapi.amap.com/v3/geocode/regeo"
+
+          {:ok,
+           %Tesla.Env{
+             status: 200,
+             headers: [{"content-type", "application/json"}],
+             body: %{
+               "status" => "1",
+               "info" => "OK",
+               "infocode" => "10000",
+               "regeocode" => %{
+                 "formatted_address" => [],
+                 "addressComponent" => %{
+                   "country" => [],
+                   "province" => [],
+                   "city" => [],
+                   "district" => [],
+                   "township" => [],
+                   "streetNumber" => %{"street" => [], "number" => []}
+                 },
+                 "pois" => [],
+                 "aois" => []
+               }
+             }
+           }}
+        end do
+        assert {:error, :amap_empty_result} = Geocoder.reverse_lookup(35.6586, 139.7454, "zh")
+      end
+    end
+
+    test "amap partial response still succeeds" do
+      System.put_env("AMAP_API_KEY", "test-amap-key")
+
+      with_mock Tesla.Adapter.Finch,
+        call: fn %Tesla.Env{} = env, _opts ->
+          assert env.url == "https://restapi.amap.com/v3/geocode/regeo"
+
+          {:ok,
+           %Tesla.Env{
+             status: 200,
+             headers: [{"content-type", "application/json"}],
+             body: %{
+               "status" => "1",
+               "info" => "OK",
+               "infocode" => "10000",
+               "regeocode" => %{
+                 "formatted_address" => [],
+                 "addressComponent" => %{
+                   "country" => "中国",
+                   "province" => "上海市",
+                   "city" => [],
+                   "district" => "浦东新区",
+                   "township" => [],
+                   "streetNumber" => %{"street" => [], "number" => []}
+                 },
+                 "pois" => [],
+                 "aois" => []
+               }
+             }
+           }}
+        end do
+        assert {:ok, %{display_name: "浦东新区", county: "浦东新区", state: "上海市", country: "中国"}} =
+                 Geocoder.reverse_lookup(31.2304, 121.4737, "zh")
       end
     end
   end

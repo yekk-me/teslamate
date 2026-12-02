@@ -2,7 +2,11 @@ FROM elixir:1.19.5-otp-28 AS builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-ENV HEX_MIRROR="https://hexpm.upyun.com" \
+# Cross-building for amd64 under QEMU: the BEAM JIT needs +JMsingle true
+# (--build-arg ERL_FLAGS="+JMsingle true"); build stage only
+ARG ERL_FLAGS=
+ENV ERL_FLAGS=${ERL_FLAGS} \
+    HEX_MIRROR="https://hexpm.upyun.com" \
     HEX_CDN="https://hexpm.upyun.com"
 
 RUN rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*

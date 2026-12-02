@@ -179,6 +179,52 @@ defmodule TeslaMate.MultiTenant.RuntimeSupervisorTest do
     assert :unlimited = TrafficLimiter.remaining("runtime-limited", :mqtt_publish)
   end
 
+  test "updates metadata.geocoder in place without restarting tenant runtime", %{
+    supervisor: supervisor
+  } do
+    t1 = tenant("runtime-geocoder", ["car-1"])
+    assert :ok = RuntimeSupervisor.sync(supervisor, [t1])
+
+    assert [{pid, _}] =
+             Registry.lookup(TeslaMate.MultiTenant.Registry, {:tenant, "runtime-geocoder"})
+
+    t2 = put_in(t1, [Access.key!(:metadata), "geocoder"], "osm")
+    assert :ok = RuntimeSupervisor.sync(supervisor, [t2])
+
+    assert [{^pid, _}] =
+             Registry.lookup(TeslaMate.MultiTenant.Registry, {:tenant, "runtime-geocoder"})
+
+    assert %Tenant{metadata: %{"geocoder" => "osm"}} =
+             TeslaMate.MultiTenant.TenantState.tenant("runtime-geocoder")
+
+    t3 = %{t2 | metadata: Map.delete(t2.metadata, "geocoder")}
+    assert :ok = RuntimeSupervisor.sync(supervisor, [t3])
+
+    assert [{^pid, _}] =
+             Registry.lookup(TeslaMate.MultiTenant.Registry, {:tenant, "runtime-geocoder"})
+
+    assert %Tenant{metadata: %{}} =
+             TeslaMate.MultiTenant.TenantState.tenant("runtime-geocoder")
+  end
+
+  test "restarts tenant runtime when metadata.restart_requested_at changes", %{
+    supervisor: supervisor
+  } do
+    t1 = tenant("runtime-restart-meta", ["car-1"])
+    assert :ok = RuntimeSupervisor.sync(supervisor, [t1])
+
+    assert [{first_pid, _}] =
+             Registry.lookup(TeslaMate.MultiTenant.Registry, {:tenant, "runtime-restart-meta"})
+
+    t2 = put_in(t1, [Access.key!(:metadata), "restart_requested_at"], "2026-12-02T00:00:00Z")
+    assert :ok = RuntimeSupervisor.sync(supervisor, [t2])
+
+    assert [{second_pid, _}] =
+             Registry.lookup(TeslaMate.MultiTenant.Registry, {:tenant, "runtime-restart-meta"})
+
+    refute first_pid == second_pid
+  end
+
   defp tenant(id, vehicle_ids) do
     {:ok, tenant} =
       Tenant.new(%{

@@ -11,6 +11,7 @@ defmodule TeslaMate.Locations.Geocoder do
   plug Tesla.Middleware.Logger, debug: true, log_level: &log_level/1
 
   alias TeslaMate.Locations.Address
+  alias TeslaMate.MultiTenant.{TenantContext, TenantState}
 
   defp hash_coordinate(lat, lon) when is_float(lat) and is_float(lon) do
     lat_rounded = Float.round(lat, 6)
@@ -20,38 +21,56 @@ defmodule TeslaMate.Locations.Geocoder do
     _ -> :erlang.phash2({lat, lon})
   end
 
-  def reverse_lookup(lat, lon, lang \\ "en") do
-    # Check for Google Maps API key first
-    google_api_key = System.get_env("GOOGLE_MAPS_API_KEY")
-    trimmed_google_key = if google_api_key, do: String.trim(google_api_key), else: ""
+  def provider do
+    case tenant_geocoder() do
+      "osm" -> :osm
+      "amap" -> if env_present?("AMAP_API_KEY"), do: :amap, else: :osm
+      _ -> env_provider()
+    end
+  end
 
-    # Check for Baidu Maps API keys
-    bd_map_ak = System.get_env("BD_MAP_AK")
-    trimmed_ak = if bd_map_ak, do: String.trim(bd_map_ak), else: ""
-    bd_map_sk = System.get_env("BD_MAP_SK")
-    trimmed_sk = if bd_map_sk, do: String.trim(bd_map_sk), else: ""
-
-    # Check for Amap API key
-    amap_key = System.get_env("AMAP_API_KEY")
-    trimmed_amap_key = if amap_key, do: String.trim(amap_key), else: ""
-
+  defp env_provider do
     cond do
-      # Prefer Google Maps if API key is available
-      trimmed_google_key != "" ->
+      env_present?("GOOGLE_MAPS_API_KEY") -> :google
+      env_present?("BD_MAP_AK") and env_present?("BD_MAP_SK") -> :baidu
+      env_present?("AMAP_API_KEY") -> :amap
+      true -> :osm
+    end
+  end
+
+  defp env_present?(name) do
+    case System.get_env(name) do
+      value when is_binary(value) -> String.trim(value) != ""
+      _ -> false
+    end
+  end
+
+  defp tenant_geocoder do
+    with id when is_binary(id) <- TenantContext.tenant_id() do
+      case Map.get(TenantState.tenant(id).metadata || %{}, "geocoder") do
+        value when is_binary(value) -> value |> String.trim() |> String.downcase()
+        _ -> nil
+      end
+    end
+  catch
+    :exit, _ -> nil
+  end
+
+  def reverse_lookup(lat, lon, lang \\ "en") do
+    case provider() do
+      :google ->
         with {:ok, address_raw} <- google_reverse_lookup(lat, lon, lang),
              {:ok, address} <- into_address_google(address_raw) do
           {:ok, address}
         end
 
-      # Fall back to Baidu Maps if API keys are available
-      trimmed_ak != "" && trimmed_sk != "" ->
+      :baidu ->
         with {:ok, address_raw} <- baidu_reverse_lookup(lat, lon, lang),
              {:ok, address} <- into_address_baidu(address_raw) do
           {:ok, address}
         end
 
-      # Fall back to Amap if API key is available
-      trimmed_amap_key != "" ->
+      :amap ->
         lat_f = to_float(lat)
         lon_f = to_float(lon)
 
@@ -61,8 +80,7 @@ defmodule TeslaMate.Locations.Geocoder do
            %{address | latitude: lat_f, longitude: lon_f, osm_id: hash_coordinate(lat_f, lon_f)}}
         end
 
-      # Default to OSM
-      true ->
+      :osm ->
         opts = [
           format: :jsonv2,
           addressdetails: 1,
@@ -437,30 +455,40 @@ defmodule TeslaMate.Locations.Geocoder do
 
   defp into_address_amap(%{"status" => "1", "regeocode" => regeocode} = _body) do
     addr = regeocode["addressComponent"] || %{}
+    formatted_address = amap_string(regeocode["formatted_address"])
 
     name =
       amap_string(get_in(regeocode, ["aois", Access.at(0), "name"])) ||
         amap_string(get_in(regeocode, ["pois", Access.at(0), "name"]))
 
-    %{
-      display_name: amap_string(regeocode["formatted_address"]) || "未知位置",
-      osm_id: nil,
-      osm_type: "node",
-      latitude: nil,
-      longitude: nil,
-      name: name,
-      house_number: amap_string(get_in(addr, ["streetNumber", "number"])),
-      road: amap_string(get_in(addr, ["streetNumber", "street"])),
-      neighbourhood: amap_string(addr["township"]),
-      city: amap_string(addr["city"]),
-      county: amap_string(addr["district"]),
-      postcode: amap_string(addr["adcode"]),
-      state: amap_string(addr["province"]),
-      state_district: nil,
-      country: amap_string(addr["country"]),
-      raw: regeocode
-    }
-    |> then(&{:ok, &1})
+    road = amap_string(get_in(addr, ["streetNumber", "street"]))
+    city = amap_string(addr["city"])
+    county = amap_string(addr["district"])
+    state = amap_string(addr["province"])
+
+    if Enum.all?([formatted_address, name, road, city, county, state], &is_nil/1) do
+      {:error, :amap_empty_result}
+    else
+      %{
+        display_name: formatted_address || name || road || city || county || state,
+        osm_id: nil,
+        osm_type: "node",
+        latitude: nil,
+        longitude: nil,
+        name: name,
+        house_number: amap_string(get_in(addr, ["streetNumber", "number"])),
+        road: road,
+        neighbourhood: amap_string(addr["township"]),
+        city: city,
+        county: county,
+        postcode: amap_string(addr["adcode"]),
+        state: state,
+        state_district: nil,
+        country: amap_string(addr["country"]),
+        raw: regeocode
+      }
+      |> then(&{:ok, &1})
+    end
   end
 
   defp into_address_amap(%{"status" => _s, "info" => info, "infocode" => code}) do
