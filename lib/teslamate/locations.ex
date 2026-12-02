@@ -55,6 +55,10 @@ defmodule TeslaMate.Locations do
     end
   end
 
+  # Baidu reverse geocode stores BD-09 coordinates (hundreds of meters offset
+  # from WGS-84) and placeholder strings ("未知街道"), so skip local caching.
+  defp find_nearby_address(_lat, _lng, :baidu), do: nil
+
   defp find_nearby_address(lat, lng, provider) do
     radius = address_cache_radius_m()
 
@@ -64,7 +68,7 @@ defmodule TeslaMate.Locations do
          true <- lat_f >= -90.0 and lat_f <= 90.0 and lng_f >= -180.0 and lng_f <= 180.0 do
       Address
       |> where([a], a.osm_type != "unknown")
-      |> where([a], not is_nil(a.name) or not is_nil(a.road) or not is_nil(a.city))
+      |> where([a], not is_nil(a.name) or not is_nil(a.road))
       |> filter_address_provider(provider)
       |> where(
         [a],
@@ -106,18 +110,6 @@ defmodule TeslaMate.Locations do
       [a],
       fragment(
         "jsonb_exists(?, 'addressComponent') AND NOT jsonb_exists(?, 'location')",
-        a.raw,
-        a.raw
-      )
-    )
-  end
-
-  defp filter_address_provider(query, :baidu) do
-    where(
-      query,
-      [a],
-      fragment(
-        "jsonb_exists(?, 'addressComponent') AND jsonb_exists(?, 'location')",
         a.raw,
         a.raw
       )

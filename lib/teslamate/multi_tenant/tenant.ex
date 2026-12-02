@@ -54,6 +54,7 @@ defmodule TeslaMate.MultiTenant.Tenant do
     metadata =
       case tenant.metadata do
         %{} = map -> Map.delete(map, "geocoder")
+        nil -> %{}
         other -> other
       end
 
